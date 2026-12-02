@@ -154,6 +154,93 @@ app.get("/transacoes", async (req, res) => {
   });
 });
 
+// O Tally manda os campos como lista: [{ key, label, type, value }, ...].
+// Procura pelo rotulo da pergunta no formulario.
+function campoTally(fields, label) {
+  if (!Array.isArray(fields)) return undefined;
+  return fields.find((campo) => campo && campo.label === label);
+}
+
+// Dropdown: value traz o id da opcao escolhida; o texto fica em options.
+// "Entrada" -> "entrada" | "Saída" -> "saida". Outro valor -> null
+function converterTipoTally(campo) {
+  if (!campo || !Array.isArray(campo.value) || !Array.isArray(campo.options)) {
+    return null;
+  }
+  const opcao = campo.options.find((o) => o.id === campo.value[0]);
+  if (!opcao || typeof opcao.text !== "string") return null;
+  const texto = opcao.text
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "")
+    .trim()
+    .toLowerCase();
+  return texto === "entrada" || texto === "saida" ? texto : null;
+}
+
+// O formulario nao tem data: usa o dia do envio no horario de Brasilia.
+// "2026-12-02T00:50:44.000Z" -> "2026-12-01" (21:50 do dia 1 em Brasilia)
+function dataDoEnvio(createdAt) {
+  const momento = new Date(createdAt);
+  if (typeof createdAt !== "string" || Number.isNaN(momento.getTime())) {
+    return null;
+  }
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Sao_Paulo",
+  }).format(momento);
+}
+
+app.post("/webhooks/tally", async (req, res) => {
+  const { submissionId, createdAt, fields } =
+    (req.body && req.body.data) || {};
+
+  const tipo = converterTipoTally(campoTally(fields, "Tipo de lançamento"));
+  const campoValor = campoTally(fields, "Valor");
+  const valor = campoValor ? campoValor.value : undefined;
+  const campoDescricao = campoTally(fields, "Descrição");
+  const descricao = campoDescricao ? campoDescricao.value : undefined;
+  const dataLancamento = dataDoEnvio(createdAt);
+
+  const erros = [];
+  if (!estaPreenchido(submissionId)) erros.push("submissionId");
+  if (tipo === null) erros.push("tipo");
+  if (typeof valor !== "number" || !Number.isFinite(valor) || valor <= 0) {
+    erros.push("valor");
+  }
+  if (dataLancamento === null) erros.push("createdAt");
+  if (!estaPreenchido(descricao)) erros.push("descricao");
+
+  if (erros.length > 0) {
+    return res.status(400).json({ erros });
+  }
+
+  // ignoreDuplicates = ON CONFLICT DO NOTHING: o banco decide sozinho, numa
+  // unica operacao, se o submissionId ja existe. Se ja existir, nada e
+  // gravado e o select devolve lista vazia.
+  const { data, error } = await supabase
+    .from("lancamentos")
+    .upsert(
+      {
+        usuario_id: 1,
+        conta_id: 1,
+        categoria_id: 1,
+        tipo,
+        valor,
+        data_lancamento: dataLancamento,
+        descricao: descricao.trim(),
+        submissao_tally: submissionId.trim(),
+      },
+      { onConflict: "submissao_tally", ignoreDuplicates: true }
+    )
+    .select("lancamento_id");
+
+  if (error) {
+    console.error("Erro do Supabase no webhook do Tally:", error);
+    return res.status(500).json({ erro: "nao_foi_possivel_salvar_lancamento" });
+  }
+
+  res.status(201).json({ duplicado: data.length === 0 });
+});
+
 // Rota inexistente: 404 em JSON em vez da pagina HTML padrao
 app.use((req, res) => {
   res.status(404).json({ erro: "rota_nao_encontrada" });
